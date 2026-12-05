@@ -1,0 +1,31 @@
+# Pins for TRANSITIVE dependencies (packages our packages depend on).
+# Without this file pip would install whatever is newest - possibly a release published hours ago.
+# Every version below was checked to be >= 2 weeks old on 2026-11-20.
+# (Two newer releases were deliberately rejected: annotated-doc 0.0.7 and click 8.5.1.)
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.10.23
+cffi==2.1.1
+click==8.5.0
+colorama==0.4.6
+cryptography==50.0.2
+greenlet==3.5.6
+h11==0.16.0
+httpcore==1.0.9
+idna==3.20
+iniconfig==2.3.1
+Mako==1.4.3
+MarkupSafe==3.0.4
+opentelemetry-api==1.45.2
+packaging==26.3
+pluggy==1.7.0
+psycopg-binary==3.3.8
+pycparser==3.12
+pydantic_core==2.50.4
+Pygments==2.21.0
+python-dotenv==1.2.4
+starlette==1.10.0
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+tzdata==2026.6

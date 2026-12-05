@@ -1,0 +1,42 @@
+[project]
+name = "accesshub-api"
+version = "0.1.0"
+description = "AccessHub business API (companies, employees, RBAC, audit, PAM)"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+# Integration tests need the Docker stack. Run them with:  pytest -m integration
+# Browser end-to-end tests (step 3.8a, opt-in, slow):      pytest -m e2e tests/e2e
+addopts = "-ra --strict-markers -m \"not integration and not e2e\""
+markers = [
+    "integration: needs the Docker stack (postgres, keycloak) running",
+    "e2e: real browser + virtual WebAuthn authenticator + temporary Keycloak realm (opt-in, slow)",
+]
+filterwarnings = [
+    # Starlette now prefers the "httpx2" package for TestClient; httpx still works.
+    # Revisit in Phase 2 when we choose the runtime HTTP client for Keycloak calls.
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+# E/F: errors, I: import order, B: likely bugs, UP: modern syntax,
+# S: flake8-bandit security checks (hard-coded secrets, unsafe calls, ...)
+select = ["E", "F", "I", "B", "UP", "S"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI dependency markers are designed to be used as default values.
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "app.api.v1.routes.needs"]
+
+[tool.ruff.lint.isort]
+# Our migrations folder is named "alembic"; the import still means the third-party package.
+known-third-party = ["alembic"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests may use assert, fake secrets, subprocess calls to git, and long SQL strings.
+"tests/**" = ["S101", "S105", "S106", "S603", "S607", "E501"]
