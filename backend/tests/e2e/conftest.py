@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import secrets
 import socket
@@ -87,9 +88,17 @@ def callbacks() -> Iterator[CallbackReceiver]:
 def api(database, realm, tmp_path_factory) -> Iterator[SimpleNamespace]:
     """The REAL API (uvicorn, real token validation against the temporary realm, real Keycloak admin client,
     real mailer to Mailpit) - configured through environment variables only, never command-line secrets."""
+    with run_test_api(realm, tmp_path_factory.mktemp("api")) as running:
+        yield running
+
+
+@contextlib.contextmanager
+def run_test_api(realm, log_dir: Path, extra_env: dict[str, str] | None = None) -> Iterator[SimpleNamespace]:
+    """Starts the test API for `realm` and stops it afterwards. `extra_env` adds settings (Phase 5: the temporary
+    realm's HR application client id); it can never change the database, the realm or the secret set below."""
     if _port_in_use(API_PORT):
         pytest.fail(f"{API_HOST}:{API_PORT} is already in use")
-    log_path = tmp_path_factory.mktemp("api") / "api.log"
+    log_path = log_dir / "api.log"
     env = {
         **os.environ,
         "ACCESSHUB_ENVIRONMENT": "test",
@@ -104,6 +113,9 @@ def api(database, realm, tmp_path_factory) -> Iterator[SimpleNamespace]:
         "ACCESSHUB_SMTP_PORT": "1025",
         "ACCESSHUB_PORTAL_URL": "http://localhost:5173",
     }
+    for key, value in (extra_env or {}).items():
+        assert key.startswith("ACCESSHUB_") and key not in env, f"{key} cannot be set through extra_env"
+        env[key] = value
     command = [
         sys.executable, "-m", "uvicorn", "app.main:create_app", "--factory",
         "--host", API_HOST, "--port", str(API_PORT),

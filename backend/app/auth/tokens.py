@@ -22,6 +22,9 @@ ALLOWED_ALGORITHMS = ("RS256",)
 REQUIRED_CLAIMS = ("exp", "iat", "iss", "aud", "sub", "azp", "typ")
 MAX_TOKEN_BYTES = 8 * 1024
 ORGANIZATION_ALIAS = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
+# Keycloak's user-session id (`sid`). Only used as a Keycloak admin path segment (R-M2), so only a plain,
+# URL-safe shape is accepted; anything else is treated as "no session id" (the caller then fails safe).
+SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,255}$")  # no "." or "/": never a path trick like ".."
 
 
 class InvalidTokenError(Exception):
@@ -46,6 +49,7 @@ class VerifiedToken:
     issued_at: datetime
     expires_at: datetime
     auth_time: datetime | None  # when the user last actually authenticated (used for step-up later)
+    session_id: str | None = None  # Keycloak's session of this sign-in (`sid`), if present and well-formed
 
 
 class TokenValidator:
@@ -150,7 +154,13 @@ class TokenValidator:
             issued_at=_timestamp(claims["iat"], "invalid_iat"),
             expires_at=_timestamp(claims["exp"], "invalid_exp"),
             auth_time=_timestamp(claims["auth_time"], "invalid_auth_time") if "auth_time" in claims else None,
+            session_id=_session_id(claims.get("sid")),
         )
+
+
+def _session_id(value: Any) -> str | None:
+    """Never a reason to refuse an otherwise valid token: a missing or odd `sid` just means "unknown"."""
+    return value if isinstance(value, str) and SESSION_ID.fullmatch(value) else None
 
 
 def _canonical_uuid(value: Any, reason: str) -> uuid.UUID:

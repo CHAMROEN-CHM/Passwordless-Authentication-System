@@ -186,6 +186,7 @@ def test_activation_grants_no_permission_roles_still_come_from_the_database(
         "company:read",
         "department:read",
         "employee:read_directory",
+        "privileged:request",  # Phase 6: every active employee may ASK for a temporary role (an admin approves)
     }
     assert roles_route.status_code == 403  # role:read belongs to roles in the DATABASE, not to activation
 

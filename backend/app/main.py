@@ -53,6 +53,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         realm=settings.keycloak_realm,
         client_id=settings.keycloak_client_id,
         client_secret=settings.keycloak_client_secret,
+        hr_app_client_uuid=settings.hr_app_client_uuid,  # Phase 5 (D5); None: HR access answers 409
     )
     app.state.mailer = SmtpMailer.from_settings(settings)  # Mailpit in development (decision D3)
     try:

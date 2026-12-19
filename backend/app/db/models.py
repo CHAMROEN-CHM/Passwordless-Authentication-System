@@ -11,8 +11,19 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Column, DateTime, FetchedValue, LargeBinary, MetaData, Table, Text, func, text
-from sqlalchemy.dialects.postgresql import INET, JSONB, UUID
+from sqlalchemy import (
+    Column,
+    DateTime,
+    FetchedValue,
+    Integer,
+    LargeBinary,
+    MetaData,
+    Table,
+    Text,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import ARRAY, INET, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 SCHEMA = "accesshub"
@@ -167,6 +178,40 @@ class KnownPasskey(Base):
     label: Mapped[str | None] = mapped_column(Text)
     first_seen_at: Mapped[datetime] = _created_at()
     removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PrivilegedAccessRequest(Base):
+    """A request for TEMPORARY access (migration 0007, Phase 6, ADR-0009); once approved, it is the grant.
+
+    Exactly one of `role` (a whole temporary role, Phase 6) and `permissions` (the FINAL permission list -
+    the request plus its companions, Phase 7, ADR-0017, migration 0008) is set; the database refuses
+    anything else, and neither can change after the insert.
+
+    The runtime role may insert only company_id, employee_id, role, permissions, duration_minutes and reason,
+    and may update only status, decided_by_employee_id, closed_by_employee_id and close_reason. The database
+    supplies id, status='pending', requested_at, and - through the trigger
+    privileged_access_requests_status_rules - every outcome timestamp from its own clock (decided_at,
+    expires_at, closed_at)."""
+
+    __tablename__ = "privileged_access_requests"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
+    )
+    company_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    employee_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    role: Mapped[str | None] = mapped_column(Text)  # NULL for a permission grant (migration 0008)
+    permissions: Mapped[list[str] | None] = mapped_column(ARRAY(Text))  # NULL for a role grant
+    duration_minutes: Mapped[int] = mapped_column(Integer)
+    reason: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text, server_default=text("'pending'"))
+    requested_at: Mapped[datetime] = _created_at()
+    decided_by_employee_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    closed_by_employee_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    close_reason: Mapped[str | None] = mapped_column(Text)
 
 
 # A plain table, not an ORM class: it has no primary key and rows are never loaded as objects.

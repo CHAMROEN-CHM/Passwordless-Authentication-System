@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import ValidationError
@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import repositories as repo
 from app.api.v1 import schemas as s
 from app.audit.service import RequestMeta
-from app.authz.dependencies import require_permission, require_self_activation
+from app.authz.dependencies import note_elevation, require_permission, require_self_activation
 from app.authz.permissions import Permission as P
 from app.authz.permissions import Role
 from app.authz.principal import OnboardingPrincipal, PlatformPrincipal, Principal, deny
@@ -22,7 +22,15 @@ from app.core.client_address import client_ip, rate_limit_network
 from app.core.rate_limit import take_slot
 from app.db.dependencies import get_db_session
 from app.db.models import Department, Invitation
-from app.services import activation, companies, employees, invitations, passkeys, redemption
+from app.services import (
+    activation,
+    companies,
+    employees,
+    invitations,
+    passkeys,
+    privileged_access,
+    redemption,
+)
 from app.services.context import ServiceContext
 
 router = APIRouter(prefix="/api/v1")
@@ -98,7 +106,9 @@ async def bootstrap_company_admin(
 
 @router.get("/me", response_model=s.MeOut, tags=["self"])
 async def me(session: Session, principal: Principal = needs(P.SELF_READ)):
-    """Your identity, roles and permissions. The portal uses permissions ONLY to hide buttons."""
+    """Your identity, roles and permissions. The portal uses permissions ONLY to hide buttons. `roles` are
+    your standing roles; `elevations` are temporary grants running now (a role, Phase 6, or a permission
+    list, Phase 7), already included in `permissions`. A grant that gives nothing is never listed."""
     permissions = sorted(p.value for p in principal.permissions)
     if isinstance(principal, PlatformPrincipal):
         return s.MeOut(type="platform_admin", roles=[], permissions=permissions)
@@ -110,6 +120,16 @@ async def me(session: Session, principal: Principal = needs(P.SELF_READ)):
         company=s.CompanyOut.model_validate(company),
         roles=sorted(principal.roles),
         permissions=permissions,
+        elevations=[
+            s.ElevationOut(
+                access_request_id=e.access_request_id,
+                role=e.role,
+                permissions=sorted(p.value for p in e.permissions),
+                expires_at=e.expires_at,
+                seconds_left=e.seconds_left,
+            )
+            for e in principal.elevations
+        ],
     )
 
 
@@ -243,11 +263,17 @@ async def list_employees(
     offset: Annotated[int, Query(ge=0)] = 0,
     principal: Principal = needs(P.EMPLOYEE_READ_DIRECTORY),
 ):
-    tenant = _ctx(request, session, principal).tenant
+    ctx = _ctx(request, session, principal)
+    tenant = ctx.tenant
     full = P.EMPLOYEE_READ in tenant.permissions  # HR/IT/admins: everyone, full record
     rows = await repo.list_employees(
         session, tenant.company_id, only_active=not full, limit=limit, offset=offset
     )
+    # Phase 6: when only a temporary role shows the full list, the read is recorded under that grant.
+    if full and note_elevation(request, principal, P.EMPLOYEE_READ):
+        await privileged_access.record_privileged_read(
+            ctx, "employee.listed", details={"count": len(rows), "offset": offset}
+        )
     model = s.EmployeeOut if full else s.EmployeeDirectoryOut
     return [model.model_validate(e) for e in rows]
 
@@ -264,6 +290,10 @@ async def get_employee(
     ctx = _ctx(request, session, principal)
     employee = await employees.load_target(ctx, employee_id)
     if P.EMPLOYEE_READ in ctx.tenant.permissions:
+        if note_elevation(request, principal, P.EMPLOYEE_READ):  # Phase 6: as in list_employees
+            await privileged_access.record_privileged_read(
+                ctx, "employee.viewed", target_type="employee", target_id=employee.id
+            )
         return s.EmployeeOut.model_validate(employee)
     if employee.status != "active":
         ctx.not_found()  # the directory only shows active colleagues
@@ -341,6 +371,9 @@ async def list_roles(
     ctx = _ctx(request, session, principal)
     employee = await employees.load_target(ctx, employee_id)
     roles = (await repo.roles_of(session, employee.company_id, [employee.id]))[employee.id]
+    await privileged_access.record_privileged_read(
+        ctx, "role.listed", target_type="employee", target_id=employee.id
+    )
     return s.RolesOut(employee_id=employee.id, roles=sorted(roles))
 
 
@@ -410,8 +443,10 @@ async def list_invitations(
     offset: Annotated[int, Query(ge=0)] = 0,
     principal: Principal = needs(P.EMPLOYEE_INVITE),
 ):
-    rows = await invitations.list_invitations(
-        _ctx(request, session, principal), employee_id, limit=limit, offset=offset
+    ctx = _ctx(request, session, principal)
+    rows = await invitations.list_invitations(ctx, employee_id, limit=limit, offset=offset)
+    await privileged_access.record_privileged_read(
+        ctx, "invitation.listed", target_type="employee", target_id=employee_id, details={"count": len(rows)}
     )
     return [_invitation_out(i) for i in rows]
 
@@ -602,10 +637,16 @@ async def list_employee_passkeys(
     principal: Principal = needs(P.CREDENTIAL_READ),
 ):
     """Passkey METADATA of an employee of your company (company admin, IT)."""
-    return [
-        _passkey_out(p)
-        for p in await passkeys.list_employee_passkeys(_ctx(request, session, principal), employee_id)
-    ]
+    ctx = _ctx(request, session, principal)
+    listed = await passkeys.list_employee_passkeys(ctx, employee_id)
+    await privileged_access.record_privileged_read(
+        ctx,
+        "credential.listed",
+        target_type="employee",
+        target_id=employee_id,
+        details={"count": len(listed)},
+    )
+    return [_passkey_out(p) for p in listed]
 
 
 @router.post("/employees/{employee_id}/passkeys/reset", response_model=s.PasskeyResetOut, tags=["passkeys"])
@@ -632,4 +673,144 @@ async def reset_employee_passkeys(
         status="invited",
         passkeys_removed=result.passkeys_removed,
         invitation_expires_at=result.invitation_expires_at,
+    )
+
+
+# =========================================================================== privileged access (Phase 6)
+# Basic PAM (ADR-0009): temporary hr_manager / it_admin with another person's approval. Requests are the
+# caller's OWN (no employee id can be named); administrators decide, but never on their own request.
+
+
+@router.post(
+    "/me/privileged-access-requests",
+    status_code=201,
+    response_model=s.AccessRequestOut,
+    tags=["privileged-access"],
+)
+async def request_privileged_access(
+    body: s.AccessRequestCreate,
+    request: Request,
+    session: Session,
+    principal: Principal = needs(P.PRIVILEGED_REQUEST),
+):
+    """Ask for temporary access for yourself: a whole role, or (Phase 7) specific permissions - the server
+    adds the companions they need and stores the final list. 422: a bad body (both or neither of `role` /
+    `permissions`, an empty list, a repeated, unknown or forbidden permission, HR-only and IT-only
+    permissions mixed). 409: `access_already_covered` (your standing roles already give all of it),
+    `access_request_open` (one open request at a time), `requester_not_active`, `company_not_active`."""
+    return await privileged_access.request_access(
+        _ctx(request, session, principal),
+        role=Role(body.role) if body.role is not None else None,
+        permissions=body.permissions,
+        duration_minutes=body.duration_minutes,
+        reason=body.reason,
+    )
+
+
+@router.get(
+    "/me/privileged-access-requests", response_model=list[s.AccessRequestOut], tags=["privileged-access"]
+)
+async def list_my_privileged_access_requests(
+    request: Request,
+    session: Session,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    principal: Principal = needs(P.PRIVILEGED_REQUEST),
+):
+    return await privileged_access.list_my_requests(
+        _ctx(request, session, principal), limit=limit, offset=offset
+    )
+
+
+@router.post(
+    "/me/privileged-access-requests/{request_id}/cancel",
+    response_model=s.AccessRequestOut,
+    tags=["privileged-access"],
+)
+async def cancel_my_privileged_access_request(
+    request_id: uuid.UUID,
+    request: Request,
+    session: Session,
+    principal: Principal = needs(P.PRIVILEGED_REQUEST),
+):
+    """Withdraw your pending request, or end your running temporary role now. Anyone else's id: 404."""
+    return await privileged_access.cancel_my_request(_ctx(request, session, principal), request_id)
+
+
+@router.get(
+    "/privileged-access-requests", response_model=list[s.AccessRequestOut], tags=["privileged-access"]
+)
+async def list_privileged_access_requests(
+    request: Request,
+    session: Session,
+    state: Literal["open", "all"] = "open",
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    principal: Principal = needs(P.PRIVILEGED_APPROVE),
+):
+    """Your company's requests: `open` = still pending, or running now (judged by the database clock)."""
+    return await privileged_access.list_company_requests(
+        _ctx(request, session, principal), open_only=state == "open", limit=limit, offset=offset
+    )
+
+
+@router.post(
+    "/privileged-access-requests/{request_id}/approve",
+    response_model=s.AccessRequestOut,
+    tags=["privileged-access"],
+)
+async def approve_privileged_access_request(
+    request_id: uuid.UUID,
+    request: Request,
+    session: Session,
+    principal: Principal = needs(P.PRIVILEGED_APPROVE),
+):
+    """Needs a passkey sign-in under 5 minutes old (else 401, RFC 9470 step-up). Your own request: 403."""
+    return await privileged_access.approve(_ctx(request, session, principal), request_id)
+
+
+@router.post(
+    "/privileged-access-requests/{request_id}/reject",
+    response_model=s.AccessRequestOut,
+    tags=["privileged-access"],
+)
+async def reject_privileged_access_request(
+    request_id: uuid.UUID,
+    request: Request,
+    session: Session,
+    principal: Principal = needs(P.PRIVILEGED_APPROVE),
+):
+    return await privileged_access.reject(_ctx(request, session, principal), request_id)
+
+
+@router.post(
+    "/privileged-access-requests/{request_id}/revoke",
+    response_model=s.AccessRequestOut,
+    tags=["privileged-access"],
+)
+async def revoke_privileged_access(
+    request_id: uuid.UUID,
+    request: Request,
+    session: Session,
+    principal: Principal = needs(P.PRIVILEGED_APPROVE),
+):
+    """End a running temporary role now: it stops counting on the holder's very next request."""
+    return await privileged_access.revoke(_ctx(request, session, principal), request_id)
+
+
+@router.get(
+    "/audit-events/privileged", response_model=list[s.PrivilegedActivityOut], tags=["privileged-access"]
+)
+async def list_privileged_activity(
+    request: Request,
+    session: Session,
+    access_request_id: uuid.UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    principal: Principal = needs(P.AUDIT_READ_PRIVILEGED),
+):
+    """E6, read-only: your company's privileged activity - request lifecycle events and every action done
+    under a temporary role, each with the exact request that authorised it. Newest first."""
+    return await privileged_access.privileged_activity(
+        _ctx(request, session, principal), access_request_id=access_request_id, limit=limit, offset=offset
     )

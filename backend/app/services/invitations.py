@@ -44,7 +44,8 @@ ACTIVATION_WINDOW = timedelta(minutes=30)
 
 
 async def _load_target_and_check_r3(ctx: ServiceContext, employee_id: uuid.UUID):
-    target = await employees.load_target(ctx, employee_id)
+    # Locked (ADR-0014): an invitation change never overlaps an offboarding / redemption of the same person.
+    target = await employees.lock_target(ctx, employee_id, company_first=False)
     # Same package: reuse the exact R3 rule of the employee service rather than a copy of it.
     await employees._protect_admins(ctx, target, await employees._target_roles(ctx, target))
     return target
@@ -169,6 +170,24 @@ async def revoke_invitation(
         return invitation  # idempotent: nothing changed, nothing audited (like revoking a role)
     if invitation.status not in repo.OPEN_INVITATION_STATUSES:
         ctx.conflict("Only an open invitation can be revoked")
+    account_locked = False
+    if invitation.status == "redeemed" and target.status == "invited":
+        # R-L2: redemption ENABLED the Keycloak account (the person may already hold a passkey and a
+        # session). Revoking must take that back - security-reducing changes first (D9): disable, end
+        # sessions, then the database. A Keycloak failure -> 503, nothing changed in the database.
+        user_id, company_id, employee_pk = target.keycloak_user_id, target.company_id, target.id
+        for step in (
+            lambda: ctx.keycloak.set_user_enabled(user_id, False),
+            lambda: ctx.keycloak.logout_user(user_id),
+        ):
+            await ctx.call_keycloak(
+                "invitation.revoked",
+                step,
+                company_id=company_id,
+                target_type="employee",
+                target_id=employee_pk,
+            )
+        account_locked = True
     if not await repo.revoke_invitation(ctx.session, target.company_id, invitation.id):
         await ctx.session.rollback()
         ctx.conflict("The invitation changed meanwhile; reload and try again")
@@ -178,7 +197,11 @@ async def revoke_invitation(
         company_id=target.company_id,
         target_type="invitation",
         target_id=invitation.id,
-        details={"employee_id": target.id, "reason": "revoked_by_user"},
+        details={
+            "employee_id": target.id,
+            "reason": "revoked_by_user",
+            "keycloak_account_disabled": account_locked,
+        },
     )
     await ctx.session.commit()
     return invitation

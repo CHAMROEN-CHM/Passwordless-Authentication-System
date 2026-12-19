@@ -16,6 +16,7 @@ from app.keycloak.admin import (
     KeycloakAdminClient,
     KeycloakConflict,
     KeycloakError,
+    KeycloakNotFound,
     KeycloakUnavailable,
 )
 from tests.support.tokens import FakeClock
@@ -360,3 +361,82 @@ async def test_passkey_inventory_outage_is_reported_as_unavailable(client, keycl
 
     with pytest.raises(KeycloakUnavailable):
         await client.passkey_inventory(user)
+
+
+# ------------------------------------------------------------------ sessions (final review R-M2)
+
+SESSIONS = f"/admin/realms/{REALM}/sessions"
+
+
+async def test_list_user_sessions_returns_only_the_ids_of_that_users_sessions(client, keycloak) -> None:
+    user = uuid.uuid4()
+    keycloak.on(
+        "GET",
+        f"{USERS}/{user}/sessions",
+        httpx.Response(
+            200,
+            json=[
+                {"id": "a1b2c3d4-0000-4000-8000-000000000001", "userId": str(user), "ipAddress": "10.0.0.1"},
+                {"id": "a1b2c3d4-0000-4000-8000-000000000002", "userId": str(user), "clients": {"x": "y"}},
+            ],
+        ),
+    )
+
+    sessions = await client.list_user_sessions(user)
+
+    assert sessions == ["a1b2c3d4-0000-4000-8000-000000000001", "a1b2c3d4-0000-4000-8000-000000000002"]
+
+
+async def test_list_user_sessions_refuses_an_answer_about_another_user(client, keycloak) -> None:
+    user = uuid.uuid4()
+    keycloak.on(
+        "GET",
+        f"{USERS}/{user}/sessions",
+        httpx.Response(200, json=[{"id": "s-1", "userId": str(uuid.uuid4())}]),
+    )
+
+    with pytest.raises(KeycloakError):
+        await client.list_user_sessions(user)
+
+
+@pytest.mark.parametrize("bad_id", [None, "", 42, "..", "../users", "a/b", "a?b", "x" * 256])
+async def test_list_user_sessions_refuses_an_unusable_session_id(client, keycloak, bad_id) -> None:
+    user = uuid.uuid4()
+    keycloak.on("GET", f"{USERS}/{user}/sessions", httpx.Response(200, json=[{"id": bad_id, "userId": str(user)}]))
+
+    with pytest.raises(KeycloakError):
+        await client.list_user_sessions(user)
+
+
+@pytest.mark.parametrize("body", [{}, "nope", None])
+async def test_list_user_sessions_refuses_an_unexpected_document(client, keycloak, body) -> None:
+    user = uuid.uuid4()
+    keycloak.on("GET", f"{USERS}/{user}/sessions", httpx.Response(200, json=body))
+
+    with pytest.raises(KeycloakError):
+        await client.list_user_sessions(user)
+
+
+async def test_delete_session_ends_exactly_one_session(client, keycloak) -> None:
+    session_id = "a1b2c3d4-0000-4000-8000-000000000001"
+    keycloak.on("DELETE", f"{SESSIONS}/{session_id}", httpx.Response(204))
+
+    await client.delete_session(session_id)
+
+    (request,) = keycloak.requests
+    assert (request.method, request.url.path) == ("DELETE", f"{SESSIONS}/{session_id}")
+
+
+@pytest.mark.parametrize("bad_id", ["", "..", ".", "../users", "a/b", "a?b", "a#b", "x" * 256])
+async def test_delete_session_refuses_an_unusable_id_before_any_request(client, keycloak, bad_id) -> None:
+    with pytest.raises(KeycloakError):
+        await client.delete_session(bad_id)
+
+    assert keycloak.requests == [] and keycloak.token_requests == 0
+
+
+async def test_delete_session_of_an_unknown_session_is_not_found(client, keycloak) -> None:
+    keycloak.on("DELETE", f"{SESSIONS}/gone", httpx.Response(404))
+
+    with pytest.raises(KeycloakNotFound):
+        await client.delete_session("gone")

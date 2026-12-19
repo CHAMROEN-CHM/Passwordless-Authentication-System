@@ -13,6 +13,7 @@ Security rules enforced here:
 from __future__ import annotations
 
 import ipaddress
+import uuid
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -107,6 +108,11 @@ class Settings(_DatabaseLocation):
     trusted_proxies: list[str] = []
     # The Keycloak client the passkey set-up link returns to (must allow <portal_url>/auth/callback).
     portal_client_id: str = "accesshub-portal"
+    # Phase 5 (decision D5): the INTERNAL id (a UUID, not the name "hr-app") of the HR application's Keycloak
+    # client, whose role `user` AccessHub grants as `hr_app_user`. The service account may not look clients
+    # up, so it is configured. Not set (the default, e.g. for the permanent realm, D4): granting HR access
+    # answers 409 "The HR application is not set up in this environment". Not a secret.
+    hr_app_client_uuid: uuid.UUID | None = None
 
     @field_validator("cors_origins")
     @classmethod

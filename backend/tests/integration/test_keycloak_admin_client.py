@@ -11,7 +11,8 @@ from app.auth.tokens import OrganizationClaim, _parse_organization
 from app.core.config import Settings
 from app.core.http import build_keycloak_http_client
 from app.keycloak.admin import KeycloakAdminClient, KeycloakConflict, KeycloakNotFound
-from tests.integration.test_keycloak_passkey_only import PASSWORD, new_user, temporary_realm
+from tests.integration.test_keycloak_auth_time import _authorize
+from tests.integration.test_keycloak_passkey_only import PASSWORD, Browser, new_user, temporary_realm
 from tests.support.keycloak_resources import ORG_ALIAS, USER_EMAIL, email_for, new_name, sweep
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
@@ -294,3 +295,42 @@ async def test_delete_credential_removes_only_the_named_users_credential(master)
             assert [c["id"] for c in realm.api.get(f"/users/{other}/credentials")] == [others["id"]]
             with pytest.raises(KeycloakNotFound):  # already gone: a clean 404, nothing else
                 await client.delete_credential(owner, owners["id"])
+
+
+async def test_sessions_are_listed_and_ended_one_at_a_time_as_the_service_account(master) -> None:
+    """R-M2 option B, on a TEMPORARY realm, as that realm's own service account (the API's least-privilege roles):
+    * a real login's access-token `sid` IS the id `list_user_sessions` returns - the property the API relies on to
+      keep the requesting device signed in while ending every other session;
+    * `delete_session` ends exactly that one session: the user's other session and another user's session stay;
+    * an already-ended session is a clean 404 (KeycloakNotFound), which the API treats as "already gone".
+    (Password logins stand in for passkey logins: only a WebAuthn ceremony can create a passkey session.)"""
+    with temporary_realm(master, passkey_only=False) as realm:
+        owner = new_user(realm.api, password=PASSWORD)
+        other = new_user(realm.api, password=PASSWORD)
+        browsers = [Browser(), Browser(), Browser()]
+        try:  # two devices for the owner, one for someone else: three separate Keycloak sessions
+            laptop = _authorize(browsers[0], realm.name, password=(owner["username"], PASSWORD))
+            phone = _authorize(browsers[1], realm.name, password=(owner["username"], PASSWORD))
+            colleague = _authorize(browsers[2], realm.name, password=(other["username"], PASSWORD))
+        finally:
+            for browser in browsers:
+                browser.close()
+        assert laptop.get("sid") and phone.get("sid") and laptop["sid"] != phone["sid"]
+        owner_id, other_id = uuid.UUID(owner["id"]), uuid.UUID(other["id"])
+
+        async with build_keycloak_http_client(Settings()) as http:
+            client = KeycloakAdminClient(
+                http, realm=realm.name, client_id="accesshub-backend", client_secret=SecretStr(realm.secret)
+            )
+            assert sorted(await client.list_user_sessions(owner_id)) == sorted([laptop["sid"], phone["sid"]])
+            assert await client.list_user_sessions(other_id) == [colleague["sid"]]
+
+            await client.delete_session(phone["sid"])
+            assert await client.list_user_sessions(owner_id) == [laptop["sid"]]  # the other device stays
+            assert await client.list_user_sessions(other_id) == [colleague["sid"]]  # someone else: untouched
+            with pytest.raises(KeycloakNotFound):  # already gone: a clean 404, nothing else
+                await client.delete_session(phone["sid"])
+
+            await client.logout_user(owner_id)  # the fail-safe path (no sid): every session ends
+            assert await client.list_user_sessions(owner_id) == []
+            assert await client.list_user_sessions(other_id) == [colleague["sid"]]

@@ -314,3 +314,23 @@ async def test_removed_key_stops_working_after_the_cache_ttl(validator, tokens, 
     clock.advance(301)
 
     assert await rejection_reason(validator, tokens.issue()) == "unknown_kid"
+
+
+# ------------------------------------------------------------------ the Keycloak session id (`sid`, R-M2)
+
+
+async def test_the_session_id_is_read_from_sid(validator, tokens) -> None:
+    result = await validator.validate(tokens.issue(sid="0f3c9a7e-55b1-4d0e-9c1f-6b2d8e4a1c3f"))
+
+    assert result.session_id == "0f3c9a7e-55b1-4d0e-9c1f-6b2d8e4a1c3f"
+
+
+@pytest.mark.parametrize(
+    "sid",
+    [REMOVE, None, "", 42, ["a"], "..", "../users", "a/b", "a?b", "a b", "x" * 256, "abc.def"],
+)
+async def test_a_missing_or_odd_sid_never_refuses_a_valid_token_it_is_just_unknown(validator, tokens, sid) -> None:
+    result = await validator.validate(tokens.issue(sid=sid))
+
+    assert result.session_id is None  # the caller then fails safe (ends every session)
+    assert result.subject is not None  # every other check unchanged: the token itself is still valid

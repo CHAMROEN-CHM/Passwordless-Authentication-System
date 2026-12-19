@@ -18,7 +18,7 @@ from app import repositories as repo
 from tests.support.api import api_client, bearer
 from tests.support.fake_keycloak import RecordingKeycloakAdmin
 from tests.support.fake_mailer import RecordingMailer
-from tests.support.seed import SeededCompany, seed_company
+from tests.support.seed import SeededCompany, seed_access_request, seed_company
 from tests.unit.test_route_guards import _api_routes
 
 pytestmark = pytest.mark.integration
@@ -29,7 +29,12 @@ ACME_PEOPLE = ("company_admin", "hr_manager", "it_admin", "employee")
 @pytest.fixture(scope="module")
 def world(superuser_engine) -> SimpleNamespace:
     with superuser_engine.begin() as conn:
-        return SimpleNamespace(acme=seed_company(conn, "xacme"), beta=seed_company(conn, "xbeta"))
+        acme, beta = seed_company(conn, "xacme"), seed_company(conn, "xbeta")
+        # Phase 6: OPEN Beta requests to attack - one pending (approve / reject / withdraw) and one running
+        # grant (revoke / end). Acme's administrators must get 404 for every one of them.
+        seed_access_request(conn, beta, "hr_manager", shape="pending", role="it_admin")
+        seed_access_request(conn, beta, "it_admin", shape="running", role="hr_manager")
+        return SimpleNamespace(acme=acme, beta=beta)
 
 
 @pytest.fixture(scope="module")
@@ -42,6 +47,7 @@ def attack_table(beta: SeededCompany) -> list[tuple[str, str, str, dict | None]]
     """(method, route template, concrete path with BETA ids, body) for every route that takes an id."""
     employee, department = beta.employees["employee"].id, beta.departments["finance"]
     invited = beta.employees["invited"].id
+    pending, running = beta.access_requests["hr_manager"], beta.access_requests["it_admin"]
     return [
         ("PATCH", "/api/v1/departments/{department_id}", f"/api/v1/departments/{department}", {"name": "Pwned"}),
         ("DELETE", "/api/v1/departments/{department_id}", f"/api/v1/departments/{department}", None),
@@ -65,6 +71,15 @@ def attack_table(beta: SeededCompany) -> list[tuple[str, str, str, dict | None]]
         ("PATCH", "/api/v1/platform/companies/{company_id}", f"/api/v1/platform/companies/{beta.id}", {"status": "suspended"}),
         ("POST", "/api/v1/platform/companies/{company_id}/admins", f"/api/v1/platform/companies/{beta.id}/admins",
          {"email": "mole@beta.test", "first_name": "M", "last_name": "M"}),
+        # Phase 6: Beta's privileged access requests - decide, revoke, or withdraw / end as if it were mine.
+        ("POST", "/api/v1/privileged-access-requests/{request_id}/approve",
+         f"/api/v1/privileged-access-requests/{pending}/approve", None),
+        ("POST", "/api/v1/privileged-access-requests/{request_id}/reject",
+         f"/api/v1/privileged-access-requests/{pending}/reject", None),
+        ("POST", "/api/v1/privileged-access-requests/{request_id}/revoke",
+         f"/api/v1/privileged-access-requests/{running}/revoke", None),
+        ("POST", "/api/v1/me/privileged-access-requests/{request_id}/cancel",
+         f"/api/v1/me/privileged-access-requests/{running}/cancel", None),
     ]  # fmt: skip
 
 
@@ -74,7 +89,7 @@ def beta_fingerprint(superuser_engine, beta: SeededCompany) -> str:
         ("companies", "SELECT t::text FROM accesshub.companies t WHERE id = :c"),
         *[(t, f"SELECT t::text FROM accesshub.{t} t WHERE company_id = :c ORDER BY t::text")  # noqa: S608
           for t in ("departments", "employees", "employee_roles", "audit_events", "invitations",
-                    "known_passkeys")],
+                    "known_passkeys", "privileged_access_requests")],
     ]  # fmt: skip
     digest = hashlib.sha256()
     with superuser_engine.connect() as su:
@@ -200,6 +215,26 @@ async def test_repositories_filter_by_company_even_when_rls_is_bypassed(test_dat
                 employee_id = beta.employees[label].id
                 assert await repo.get_invitation(session, acme.id, employee_id, invitation.id) is None
                 assert await repo.list_invitations(session, acme.id, employee_id, limit=200, offset=0) == []
+            # Phase 6: privileged access requests and the privileged-activity list.
+            for label, request_id in beta.access_requests.items():
+                employee_id = beta.employees[label].id
+                assert await repo.get_access_request(session, acme.id, request_id) is None
+                assert await repo.lock_access_request(session, acme.id, request_id) is None
+                assert await repo.access_request_views(session, acme.id, request_id=request_id) == []
+                assert await repo.access_request_views(session, acme.id, employee_id=employee_id) == []
+                assert not await repo.has_open_access_request(session, acme.id, employee_id)
+                assert await repo.lock_open_access_requests(session, acme.id, employee_id) == []
+                assert await repo.expire_access_requests(session, acme.id, employee_id) == []
+                assert not await repo.change_access_request(
+                    session, acme.id, request_id, from_status="pending", to_status="cancelled"
+                )
+            listed = await repo.access_request_views(session, acme.id, limit=200)
+            assert {row[0].company_id for row in listed} <= {acme.id}
+            activity = await repo.privileged_activity(
+                session, acme.id, access_request_id=None, limit=200, offset=0
+            )
+            assert {row[0].company_id for row in activity} <= {acme.id}
+            await session.rollback()
             await session.close()
     finally:
         await engine.dispose()

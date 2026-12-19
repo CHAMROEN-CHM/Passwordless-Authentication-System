@@ -26,6 +26,8 @@ EXPECTED_TABLE_PRIVILEGES = {
     "invitations": {"SELECT"},
     "known_passkeys": {"SELECT"},
     "rate_limit_hits": {"SELECT", "DELETE"},  # no tenant data; rows leave once outside the window
+    # Phase 6 (migration 0007): INSERT and UPDATE per column only, never DELETE (the history stays).
+    "privileged_access_requests": {"SELECT"},
 }
 EXPECTED_UPDATABLE_COLUMNS = {
     "companies": {"name", "status", "updated_at"},
@@ -42,6 +44,8 @@ EXPECTED_UPDATABLE_COLUMNS = {
     # Only the status: the trigger writes redeemed_at / completed_at / closed_at from the database clock.
     "invitations": {"status"},
     "known_passkeys": {"label", "removed_at"},
+    # The trigger writes decided_at / expires_at / closed_at from the database clock; the API may not.
+    "privileged_access_requests": {"status", "decided_by_employee_id", "closed_by_employee_id", "close_reason"},
 }
 # Tables where INSERT is granted per column (values the database must generate are left out).
 EXPECTED_INSERTABLE_COLUMNS = {
@@ -72,6 +76,9 @@ EXPECTED_INSERTABLE_COLUMNS = {
     },
     "known_passkeys": {"company_id", "employee_id", "credential_id", "label"},
     "rate_limit_hits": {"bucket"},  # hit_at is always the database clock
+    # Only what the requester chooses: id, status, requested_at and every outcome come from the database.
+    # Phase 7 (migration 0008, ADR-0017): `permissions` - insert only, never UPDATE (it can never change).
+    "privileged_access_requests": {"company_id", "employee_id", "role", "duration_minutes", "reason", "permissions"},
     # A new employee can never START active, activated or offboarded: status, activated_at, offboarded_at,
     # created_at and updated_at come from the database defaults (migration 0005).
     "employees": {
@@ -128,6 +135,7 @@ def test_every_tenant_table_has_forced_rls_and_a_policy(superuser) -> None:
         "audit_events",
         "invitations",
         "known_passkeys",
+        "privileged_access_requests",
     }
     for table, enabled, forced, policies in rows:
         assert enabled and forced and policies > 0, (

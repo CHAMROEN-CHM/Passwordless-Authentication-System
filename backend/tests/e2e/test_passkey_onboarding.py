@@ -30,8 +30,16 @@ pytestmark = pytest.mark.e2e
 
 GONE = "This invitation link is no longer valid."
 INVITE_LINK = re.compile(r"(?P<base>https?://\S+?/invite)(?P<rest>[?#]\S*)")
-# The employee baseline (D11, step 3.7: every active employee may manage their OWN passkeys).
-BASELINE = {"self:read", "self:manage_passkeys", "company:read", "department:read", "employee:read_directory"}
+# The employee baseline (D11, step 3.7: every active employee may manage their OWN passkeys; Phase 6: every active
+# employee may ASK for a temporary role - asking grants nothing until a company admin approves).
+BASELINE = {
+    "self:read",
+    "self:manage_passkeys",
+    "company:read",
+    "department:read",
+    "employee:read_directory",
+    "privileged:request",
+}
 
 
 # ------------------------------------------------------------------ helpers (the API, as HR and the portal use it)

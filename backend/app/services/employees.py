@@ -1,8 +1,16 @@
 """Employee lifecycle and role assignment, with business rules R1-R7 (docs/phase-2-design.md, section 5).
 
-Order for every change: load the target THROUGH THE TENANT FILTER -> check rules -> change Keycloak
-(with compensation if the database then fails) -> audit in the same transaction -> commit.
-Keycloak ids always come from the loaded (tenant-scoped) row, never from the request.
+Order for every change: load the target THROUGH THE TENANT FILTER -> LOCK it -> check rules on the fresh,
+locked values -> change Keycloak (with compensation if the database then fails) -> audit in the same
+transaction -> commit. Keycloak ids always come from the loaded (tenant-scoped) row, never from the request.
+
+Serialisation (final review R-M1 / R-L1, ADR-0014): every lifecycle change of an employee holds that
+employee's row lock (SELECT ... FOR UPDATE) from before its first Keycloak call until its commit, so two
+changes of the same person run one after the other. Without it, a rename (Keycloak: read the whole user,
+write it back) could write `enabled=true` back over a suspension running at the same moment. Changes that can
+remove an ACTIVE company admin (suspend, offboard, revoking company_admin, the IT passkey reset) and the
+reactivation (which must see the company's current status, T41) first lock the COMPANY row. Lock order
+everywhere: company -> employee -> invitation.
 """
 
 from __future__ import annotations
@@ -20,9 +28,11 @@ from app import repositories as repo
 from app.authz.permissions import Role
 from app.db.models import Company, Employee, EmployeeRole
 from app.keycloak.admin import KeycloakConflict
+from app.services import privileged_access
 from app.services.context import ServiceContext, best_effort
 
 ADMIN = Role.COMPANY_ADMIN.value
+HR_APP = Role.HR_APP_USER.value
 UPDATABLE_FIELDS = ("first_name", "last_name", "job_title", "department_id")
 
 
@@ -31,6 +41,18 @@ async def load_target(ctx: ServiceContext, employee_id: uuid.UUID) -> Employee:
     if employee is None:
         ctx.not_found()  # unknown, or another company's employee: same answer
     return employee
+
+
+async def lock_target(ctx: ServiceContext, employee_id: uuid.UUID, *, company_first: bool) -> Employee:
+    """The target through the tenant filter (404 for unknown or foreign ids, before any lock), then LOCKED
+    with fresh values. `company_first`: take the company row lock before the employee's (lock order)."""
+    target = await load_target(ctx, employee_id)
+    if company_first:
+        await repo.lock_company(ctx.session, target.company_id)
+    locked = await repo.lock_employee(ctx.session, target.company_id, target.id)
+    if locked is None:  # cannot happen inside one company's tenant context; fail closed
+        ctx.not_found()
+    return locked
 
 
 async def _target_roles(ctx: ServiceContext, employee: Employee) -> set[str]:
@@ -49,7 +71,9 @@ async def _not_self(ctx: ServiceContext, target: Employee, rule: str) -> None:
 
 
 async def _keep_one_active_admin(ctx: ServiceContext, target: Employee, target_roles: set[str]) -> None:
-    """R4: the company must always keep at least one ACTIVE company admin."""
+    """R4: the company must always keep at least one ACTIVE company admin. The caller must hold the COMPANY
+    row lock (`lock_target(..., company_first=True)`): two admins removing each other at the same moment
+    would otherwise both count two and both succeed (finding R-L1)."""
     if ADMIN in target_roles and target.status == "active":
         if await repo.count_active_company_admins(ctx.session, target.company_id) <= 1:
             ctx.conflict("The last active company administrator cannot lose access")
@@ -68,7 +92,6 @@ async def _check_department(
 
 # --------------------------------------------------------------------------- create
 
-
 async def create_employee(
     ctx: ServiceContext,
     company: Company,
@@ -85,6 +108,9 @@ async def create_employee(
 
     `before_commit` runs inside the same transaction, just before the commit (the bootstrap flow sends
     the first admin's invitation there). If it fails, nothing is kept and the Keycloak user is deleted."""
+    if HR_APP in roles:
+        # Phase 5 (D3): HR access only for ACTIVE employees, and only through grant_role (Keycloak sync).
+        raise ValueError("hr_app_user cannot be given at creation; grant it after activation")
     await _check_department(ctx, company.id, department_id)
     try:
         keycloak_user_id = await ctx.call_keycloak(
@@ -159,7 +185,9 @@ async def create_employee(
 
 
 async def update_employee(ctx: ServiceContext, employee_id: uuid.UUID, changes: dict[str, Any]) -> Employee:
-    target = await load_target(ctx, employee_id)
+    # Locked: the Keycloak rename reads the whole user and writes it back, so it must never overlap a
+    # suspension / offboarding of the same person (it would write `enabled=true` back - R-M1).
+    target = await lock_target(ctx, employee_id, company_first=False)
     await _protect_admins(ctx, target, await _target_roles(ctx, target))
     if target.status == "offboarded":
         ctx.conflict("Offboarded employees cannot be changed")
@@ -200,7 +228,7 @@ async def update_employee(ctx: ServiceContext, employee_id: uuid.UUID, changes: 
 
 
 async def suspend_employee(ctx: ServiceContext, employee_id: uuid.UUID) -> Employee:
-    target = await load_target(ctx, employee_id)
+    target = await lock_target(ctx, employee_id, company_first=True)
     roles = await _target_roles(ctx, target)
     await _not_self(ctx, target, "rule_r2_self_suspend")
     await _protect_admins(ctx, target, roles)
@@ -223,6 +251,10 @@ async def suspend_employee(ctx: ServiceContext, employee_id: uuid.UUID) -> Emplo
         target_type="employee",
         target_id=target.id,
     )
+    # Phase 6: pending requests are cancelled and running temporary roles end, in this same transaction.
+    await privileged_access.close_for_lifecycle(
+        ctx, target.company_id, target.id, reason=privileged_access.EMPLOYEE_SUSPENDED
+    )
     target.status = "suspended"
     await ctx.audit(
         "employee.suspended", company_id=target.company_id, target_type="employee", target_id=target.id
@@ -232,10 +264,15 @@ async def suspend_employee(ctx: ServiceContext, employee_id: uuid.UUID) -> Emplo
 
 
 async def reactivate_employee(ctx: ServiceContext, employee_id: uuid.UUID) -> Employee:
-    target = await load_target(ctx, employee_id)
+    target = await lock_target(ctx, employee_id, company_first=True)
     await _protect_admins(ctx, target, await _target_roles(ctx, target))
     if target.status != "suspended":
         ctx.conflict("Only suspended employees can be reactivated")
+    company = await repo.get_company(ctx.session, target.company_id)  # locked above: current status
+    if company is None or company.status != "active":
+        # T41: never re-enable a Keycloak account while its company is suspended (the company's
+        # suspension may have committed while this request waited for the lock).
+        ctx.conflict("The company is not active")
 
     # Security-increasing change: database first, Keycloak last, undo Keycloak if the commit fails.
     target.status = "active"
@@ -261,7 +298,7 @@ async def reactivate_employee(ctx: ServiceContext, employee_id: uuid.UUID) -> Em
 
 
 async def offboard_employee(ctx: ServiceContext, employee_id: uuid.UUID) -> Employee:
-    target = await load_target(ctx, employee_id)
+    target = await lock_target(ctx, employee_id, company_first=True)
     roles = await _target_roles(ctx, target)
     await _not_self(ctx, target, "rule_r2_self_offboard")
     await _protect_admins(ctx, target, roles)
@@ -269,6 +306,9 @@ async def offboard_employee(ctx: ServiceContext, employee_id: uuid.UUID) -> Empl
         ctx.conflict("Employee is already offboarded")
     await _keep_one_active_admin(ctx, target, roles)
 
+    # Security-reducing, Keycloak first. HR access goes first of all: if the HR client cannot be verified,
+    # nothing has changed yet (409); suspension still works in that case.
+    await remove_hr_app_access(ctx, target, roles, "employee.offboarded")
     await ctx.call_keycloak(
         "employee.offboarded",
         lambda: ctx.keycloak.set_user_enabled(target.keycloak_user_id, False),
@@ -283,6 +323,10 @@ async def offboard_employee(ctx: ServiceContext, employee_id: uuid.UUID) -> Empl
         target_type="employee",
         target_id=target.id,
     )
+    # Phase 6: pending requests are cancelled and running temporary roles end, in this same transaction.
+    await privileged_access.close_for_lifecycle(
+        ctx, target.company_id, target.id, reason=privileged_access.EMPLOYEE_OFFBOARDED
+    )
     for role in sorted(roles):  # R7: every role is revoked, each one audited
         await ctx.audit(
             "role.revoked",
@@ -296,6 +340,16 @@ async def offboard_employee(ctx: ServiceContext, employee_id: uuid.UUID) -> Empl
             EmployeeRole.company_id == target.company_id, EmployeeRole.employee_id == target.id
         )
     )
+    # An open (pending or redeemed) invitation must not outlive the person's employment (R-M1): close it,
+    # so its link stops working. The employee row lock is held, so a redemption cannot be half-way through.
+    for invitation_id in await repo.close_open_invitations(ctx.session, target.company_id, target.id):
+        await ctx.audit(
+            "invitation.revoked",
+            company_id=target.company_id,
+            target_type="invitation",
+            target_id=invitation_id,
+            details={"employee_id": target.id, "reason": "offboarded"},
+        )
     target.status, target.offboarded_at = "offboarded", datetime.now(UTC)
     await ctx.audit(
         "employee.offboarded", company_id=target.company_id, target_type="employee", target_id=target.id
@@ -308,9 +362,11 @@ async def offboard_employee(ctx: ServiceContext, employee_id: uuid.UUID) -> Empl
 
 
 async def grant_role(ctx: ServiceContext, employee_id: uuid.UUID, role: Role) -> set[str]:
-    target = await load_target(ctx, employee_id)
+    target = await lock_target(ctx, employee_id, company_first=False)  # R5 judged on the current status
     await _not_self(ctx, target, "rule_r1_self_role_change")
     roles = await _target_roles(ctx, target)
+    if role is Role.HR_APP_USER:
+        return await _grant_hr_app_access(ctx, target, roles)
     if role.value in roles:
         return roles  # idempotent: nothing changed, nothing audited
     if target.status != "active":
@@ -335,9 +391,12 @@ async def grant_role(ctx: ServiceContext, employee_id: uuid.UUID, role: Role) ->
 
 
 async def revoke_role(ctx: ServiceContext, employee_id: uuid.UUID, role: Role) -> set[str]:
-    target = await load_target(ctx, employee_id)
+    # Revoking company_admin can remove the last active admin: R4 counts under the company lock (R-L1).
+    target = await lock_target(ctx, employee_id, company_first=role is Role.COMPANY_ADMIN)
     await _not_self(ctx, target, "rule_r1_self_role_change")
     roles = await _target_roles(ctx, target)
+    if role is Role.HR_APP_USER:
+        return await _revoke_hr_app_access(ctx, target, roles)
     if role.value not in roles:
         return roles
     if role is Role.COMPANY_ADMIN:
@@ -358,3 +417,145 @@ async def revoke_role(ctx: ServiceContext, employee_id: uuid.UUID, role: Role) -
     )
     await ctx.session.commit()
     return roles - {role.value}
+
+
+# --------------------------------------------------------------------------- HR application access (Phase 5)
+#
+# `hr_app_user` lives in TWO places that must agree: the database row (AccessHub's record, shown in the admin
+# console) and the Keycloak client role `hr-app:user` (what the HR application checks). Rules (D1-D7):
+# * grant (raises access): R5 - active employees only. Database first (row, audit, flush), then Keycloak
+#   (verified mapping), then commit; if the commit fails, the mapping is removed again.
+# * revoke (lowers access, D6): Keycloak first - remove the role, then end ALL her Keycloak sessions - then
+#   the database and the audit, then commit. If anything fails half-way, the role is already gone from
+#   Keycloak (fail-safe), the request answers an error and repeating the revoke finishes it.
+# * offboarding and the IT passkey reset (D7) remove it too (`remove_hr_app_access`), Keycloak first.
+
+
+async def _grant_hr_app_access(ctx: ServiceContext, target: Employee, roles: set[str]) -> set[str]:
+    held = HR_APP in roles
+    if target.status != "active":
+        if held:  # kept during a suspension: nothing to change (as for every role)
+            return roles
+        ctx.conflict("Roles can only be granted to active employees")  # R5 (D3)
+    if not held:
+        ctx.session.add(
+            EmployeeRole(
+                company_id=target.company_id,
+                employee_id=target.id,
+                role=HR_APP,
+                granted_by_sub=ctx.principal.subject,
+            )
+        )
+        await ctx.audit(
+            "role.granted",
+            company_id=target.company_id,
+            target_type="employee",
+            target_id=target.id,
+            details={"role": HR_APP},
+        )
+        await ctx.session.flush()  # the row is valid before Keycloak is touched
+
+    added = await ctx.call_keycloak(
+        "role.granted",
+        lambda: ctx.keycloak.add_hr_app_role(target.keycloak_user_id),
+        company_id=target.company_id,
+        target_type="employee",
+        target_id=target.id,
+    )
+    if held and not added:
+        return roles  # repeated grant: already consistent everywhere, nothing audited
+    if held:  # the record said yes but Keycloak said no: the mapping was put back
+        await ctx.audit(
+            "role.granted",
+            company_id=target.company_id,
+            target_type="employee",
+            target_id=target.id,
+            details={"role": HR_APP, "keycloak_resynced": True},
+        )
+    try:
+        await ctx.session.commit()
+    except BaseException:
+        if added:
+            await best_effort(
+                "remove the HR role again", lambda: ctx.keycloak.remove_hr_app_role(target.keycloak_user_id)
+            )
+        raise
+    return roles | {HR_APP}
+
+
+async def _revoke_hr_app_access(ctx: ServiceContext, target: Employee, roles: set[str]) -> set[str]:
+    held = HR_APP in roles
+    if not held and not ctx.keycloak.hr_app_configured:
+        return roles  # nothing recorded, and nothing AccessHub could have mapped here
+    removed = await ctx.call_keycloak(
+        "role.revoked",
+        lambda: ctx.keycloak.remove_hr_app_role(target.keycloak_user_id),
+        company_id=target.company_id,
+        target_type="employee",
+        target_id=target.id,
+    )
+    if not held and not removed:
+        return roles  # repeated revoke: already gone everywhere
+    # D6: end every Keycloak session of hers. The HR application hears it at once (back-channel logout);
+    # the portal and any other application of the same session (e.g. Finance) sign her out too.
+    await ctx.call_keycloak(
+        "role.revoked",
+        lambda: ctx.keycloak.logout_user(target.keycloak_user_id),
+        company_id=target.company_id,
+        target_type="employee",
+        target_id=target.id,
+    )
+    details: dict[str, Any] = {"role": HR_APP, "signed_out_everywhere": True}
+    if held:
+        await ctx.session.execute(
+            delete(EmployeeRole).where(
+                EmployeeRole.company_id == target.company_id,
+                EmployeeRole.employee_id == target.id,
+                EmployeeRole.role == HR_APP,
+            )
+        )
+    else:  # Keycloak held a mapping the database did not record (e.g. a failed undo): now consistent
+        details["keycloak_only"] = True
+    await ctx.audit(
+        "role.revoked",
+        company_id=target.company_id,
+        target_type="employee",
+        target_id=target.id,
+        details=details,
+    )
+    await ctx.session.commit()
+    return roles - {HR_APP}
+
+
+async def remove_hr_app_access(ctx: ServiceContext, target: Employee, roles: set[str], action: str) -> None:
+    """Offboarding and the IT passkey reset (D7): take `hr-app:user` away in Keycloak, as the FIRST
+    security-reducing step (if the HR client cannot be verified, nothing has changed yet: 409). Runs when the
+    database records the role, and whenever the HR client is configured (it also clears a mapping the
+    database never recorded). The caller deletes the database row and audits it."""
+    if HR_APP not in roles and not ctx.keycloak.hr_app_configured:
+        return
+    await ctx.call_keycloak(
+        action,
+        lambda: ctx.keycloak.remove_hr_app_role(target.keycloak_user_id),
+        company_id=target.company_id,
+        target_type="employee",
+        target_id=target.id,
+    )
+
+
+async def drop_hr_app_role_record(ctx: ServiceContext, target: Employee, *, reason: str) -> None:
+    """The database half of `remove_hr_app_access` (call it after that, in the same transaction)."""
+    await ctx.session.execute(
+        delete(EmployeeRole).where(
+            EmployeeRole.company_id == target.company_id,
+            EmployeeRole.employee_id == target.id,
+            EmployeeRole.role == HR_APP,
+        )
+    )
+    await ctx.audit(
+        "role.revoked",
+        company_id=target.company_id,
+        target_type="employee",
+        target_id=target.id,
+        details={"role": HR_APP, "reason": reason},
+    )

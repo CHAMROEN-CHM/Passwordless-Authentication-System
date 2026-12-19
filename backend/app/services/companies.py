@@ -21,7 +21,7 @@ from app.db.models import Company, Employee
 from app.db.tenant import set_tenant_context
 from app.keycloak.admin import KeycloakConflict
 from app.mail.mailer import Mailer
-from app.services import employees, invitations
+from app.services import employees, invitations, privileged_access
 from app.services.context import ServiceContext, best_effort
 
 
@@ -71,17 +71,116 @@ async def list_companies(ctx: ServiceContext) -> list[Company]:
     return list(await ctx.session.scalars(select(Company).order_by(Company.name)))
 
 
+# Employees whose Keycloak account a company suspension disables (offboarded ones are disabled for good).
+SUSPENSION_SCOPE = ("invited", "active", "suspended")
+
+
 async def set_company_status(ctx: ServiceContext, company_id: uuid.UUID, status: str) -> Company:
-    company = await repo.get_company(ctx.session, company_id)
+    """Suspend or reactivate a company - in the database AND in Keycloak (threat T41, ADR-0014).
+
+    The AccessHub API already refuses every user of a suspended company, but the Phase 4 applications trust
+    Keycloak alone, so a suspension must reach Keycloak:
+    * suspend: lock the company row, then every non-offboarded employee row (id order); for each of them
+      disable the Keycloak account and end its sessions - Keycloak FIRST (security-reducing), then the
+      status, the audit and the commit. A Keycloak failure stops with 503 and an audited failure; whatever
+      already happened only REDUCED access, and sending the same request again completes it (a repeated
+      suspension re-applies the Keycloak side, so it is also the repair for a partial failure).
+    * reactivate: re-enable ONLY employees whose status is `active`. Invited employees stay disabled (a
+      redeemed-but-not-activated invitation has to be sent again); suspended and offboarded ones are not
+      touched. Security-INCREASING, so the database change is made first (flushed, not committed), the
+      accounts are enabled last, and if anything fails the accounts enabled so far are disabled again
+      (best effort) and nothing is committed.
+    Reactivating a company that is already active changes nothing (it never re-enables accounts that
+    another failed operation left disabled - that would undo a lock-out)."""
+    company = await repo.lock_company(ctx.session, company_id)
     if company is None:
         ctx.not_found()
-    if company.status != status:
+    unchanged = company.status == status
+    if unchanged and status == "active":
+        return company
+    await set_tenant_context(ctx.session, company.id)  # acting inside this one company, explicitly
+    if status == "suspended":
+        await _suspend_identities(ctx, company)
+        # Phase 6: every pending request of the company is cancelled and every running temporary role ends
+        # (the employee rows are locked above, company -> employee -> request).
+        await privileged_access.close_for_lifecycle(
+            ctx, company.id, None, reason=privileged_access.COMPANY_SUSPENDED
+        )
+    else:
         company.status = status
-        await set_tenant_context(ctx.session, company.id)
-        action = "company.suspended" if status == "suspended" else "company.reactivated"
-        await ctx.audit(action, company_id=company.id, target_type="company", target_id=company.id)
-        await ctx.session.commit()
+        await ctx.audit(
+            "company.reactivated", company_id=company.id, target_type="company", target_id=company.id
+        )
+        await ctx.session.flush()
+        await _reactivate_identities(ctx, company)
+        return company
+    if not unchanged:
+        company.status = status
+    await ctx.audit(
+        "company.suspended",
+        company_id=company.id,
+        target_type="company",
+        target_id=company.id,
+        details={"repeated": unchanged} if unchanged else None,
+    )
+    await ctx.session.commit()
     return company
+
+
+async def _suspend_identities(ctx: ServiceContext, company: Company) -> None:
+    people = await repo.lock_company_employees(ctx.session, company.id, statuses=SUSPENSION_SCOPE)
+    for person in people:
+        user_id, person_id = person.keycloak_user_id, person.id
+        for step in (
+            lambda user_id=user_id: ctx.keycloak.set_user_enabled(user_id, False),
+            lambda user_id=user_id: ctx.keycloak.logout_user(user_id),
+        ):
+            await ctx.call_keycloak(
+                "company.suspended", step, company_id=company.id, target_type="employee", target_id=person_id
+            )
+        await ctx.audit(
+            "employee.identity_locked",
+            company_id=company.id,
+            target_type="employee",
+            target_id=person_id,
+            details={"reason": "company_suspended", "status": person.status},
+        )
+
+
+async def _reactivate_identities(ctx: ServiceContext, company: Company) -> None:
+    people = await repo.lock_company_employees(ctx.session, company.id, statuses=("active",))
+    targets = [(p.keycloak_user_id, p.id) for p in people]  # plain values: a rollback expires ORM rows
+    company_pk = company.id
+    enabled: list[uuid.UUID] = []
+
+    async def undo() -> None:
+        for user_id in enabled:
+            await best_effort(
+                "re-disable Keycloak user after a failed company reactivation",
+                lambda user_id=user_id: ctx.keycloak.set_user_enabled(user_id, False),
+            )
+
+    try:
+        for user_id, person_id in targets:
+            await ctx.call_keycloak(
+                "company.reactivated",
+                lambda user_id=user_id: ctx.keycloak.set_user_enabled(user_id, True),
+                company_id=company_pk,
+                target_type="employee",
+                target_id=person_id,
+            )
+            enabled.append(user_id)
+            await ctx.audit(
+                "employee.identity_unlocked",
+                company_id=company_pk,
+                target_type="employee",
+                target_id=person_id,
+                details={"reason": "company_reactivated"},
+            )
+        await ctx.session.commit()
+    except BaseException:
+        await undo()
+        raise
 
 
 async def bootstrap_company_admin(

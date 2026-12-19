@@ -6,7 +6,12 @@ only after a valid token) / 429 from the rate limiter. The specific reason is re
 
 Order of work - ONE database transaction, the commit comes last:
 1. Find the invitation by SHA-256(token) only (RLS shows that one row), then set the tenant context
-   from the row and load the employee and company through the tenant filter.
+   from the row, LOCK the employee row (fresh values) and only then read the invitation's current state and
+   the company through the tenant filter. The employee lock serialises the redemption with every lifecycle
+   change of that person (offboarding, suspension, IT reset, invitation revoke, company suspension): without
+   it, an offboarding could finish while this request was half-way, and step 5 would then ENABLE the account
+   of someone already offboarded (final review R-M1, ADR-0014). Lock order: employee, then the invitation
+   (step 3's claim) - the same order every other path uses.
 2. Refuse (generic 410) unless: status pending, not expired (database clock), employee `invited`,
    company active, invitation bound to the employee's current e-mail. Expired and inconsistent
    invitations are CLOSED (fail closed); used ones are only audited.
@@ -94,8 +99,11 @@ async def redeem(
     await set_tenant_context(session, company_id)
 
     invitation = await repo.get_invitation_by_id(session, company_id, invitation_id)
-    employee = await repo.get_employee(session, company_id, invitation.employee_id)
+    employee = await repo.lock_employee(session, company_id, invitation.employee_id)  # waits for any change
+    await session.refresh(invitation)  # its state as committed by whoever held the lock before us
     company = await repo.get_company(session, company_id)
+    if company is not None:
+        await session.refresh(company)  # current status (a company suspension may just have committed)
     if invitation.status != "pending":
         await _refuse(
             session,

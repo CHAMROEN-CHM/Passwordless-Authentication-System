@@ -42,10 +42,27 @@ def require_permission(permission: Permission) -> PermissionCheck:
                 company_id=principal.company_id if isinstance(principal, TenantPrincipal) else None,
                 details={"method": request.method, "route": getattr(route, "path", None)},
             )
+        note_elevation(request, principal, permission)
         return principal
 
     check.required_permission = permission  # type: ignore[attr-defined]  # read by the deny-by-default test
     return check
+
+
+def note_elevation(request: Request, principal: Principal, permission: Permission) -> bool:
+    """Phase 6: if ONLY a temporary grant gives `permission`, every audit event of this request names that
+    exact grant (app/audit/service.py adds it): `{access_request_id, role, permission}` - Phase 7 (ADR-0017
+    Decision G) adds the exact permission, and `role` is null for a permission grant. `elevation_for` only
+    returns a grant that explicitly gives `permission`, so no grant is ever tagged with a permission it does
+    not hold (`audit_tag` refuses that too). A standing role or the baseline: no tag. Also called by
+    routes that show MORE to holders of a further permission than their own route permission requires
+    (the employee directory with `employee:read`). Returns whether the request is now tagged."""
+    if isinstance(principal, TenantPrincipal):
+        elevation = principal.elevation_for(permission)
+        if elevation is not None:
+            request.state.elevation = elevation.audit_tag(permission)
+            return True
+    return False
 
 
 def require_self_activation() -> Callable[..., Awaitable[OnboardingPrincipal]]:

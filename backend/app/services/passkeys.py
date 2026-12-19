@@ -22,6 +22,11 @@ max_age=300`, and the portal signs in again with max_age.
 Order of changes (D9): security-REDUCING Keycloak changes first (disable, end sessions, delete credentials),
 then the database. If Keycloak fails midway, the person is left with FEWER rights, never more, and the
 failure is audited.
+
+Removing your own passkey ends your OTHER sessions (final review R-M2, decision: option B, ADR-0014): a lost
+or stolen device that still has an open tab must not keep renewing tokens after its passkey is removed, while
+the device doing the removal stays signed in. The current session is the access token's `sid`; without one
+(not expected from Keycloak) every session ends, the caller's too - fail safe.
 """
 
 from __future__ import annotations
@@ -29,7 +34,7 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
 
@@ -37,21 +42,24 @@ from app import repositories as repo
 from app.audit.service import AuditEntry, Outcome, record_separately
 from app.core.config import Settings
 from app.db.models import Employee
-from app.keycloak.admin import KeycloakNotFound, Passkey, PasskeyInventory
+from app.keycloak.admin import KeycloakError, KeycloakNotFound, Passkey, PasskeyInventory
 from app.mail.mailer import MailDeliveryError, Mailer
 from app.mail.templates import passkey_added_email, passkey_removed_email, passkey_reset_notice_email
-from app.services import employees, invitations
+from app.services import employees, invitations, privileged_access
 from app.services.context import ServiceContext
+
+# The step-up check moved to its own module in Phase 6 (approving a privileged access request uses it too);
+# these names stay importable from here, unchanged.
+from app.services.step_up import (  # noqa: F401
+    STEP_UP_CHALLENGE,
+    STEP_UP_DETAIL,
+    STEP_UP_FUTURE_TOLERANCE,
+    STEP_UP_MAX_AGE,
+    require_recent_authentication,
+)
 
 logger = logging.getLogger(__name__)
 
-STEP_UP_MAX_AGE = timedelta(seconds=300)
-STEP_UP_FUTURE_TOLERANCE = timedelta(seconds=30)  # the token validator's clock-skew leeway
-STEP_UP_DETAIL = "A recent sign-in is required"
-STEP_UP_CHALLENGE = (
-    'Bearer error="insufficient_user_authentication", '
-    'error_description="A recent sign-in is required", max_age=300'
-)
 LAST_PASSKEY = "You cannot remove your only passkey"
 NOT_RESETTABLE = "Only active or invited employees can have their passkeys reset"
 MAIL_UNAVAILABLE = invitations.MAIL_UNAVAILABLE
@@ -74,20 +82,6 @@ class ResetResult:
 
 
 # --------------------------------------------------------------------------- shared helpers
-
-
-def require_recent_authentication(ctx: ServiceContext) -> None:
-    """RFC 9470 step-up: the caller's last REAL sign-in (`auth_time`) must be under 5 minutes old."""
-    token = getattr(ctx.request.state, "verified_token", None)
-    auth_time = token.auth_time if token is not None else None
-    now = datetime.now(UTC)
-    if auth_time is None or now - auth_time > STEP_UP_MAX_AGE or auth_time - now > STEP_UP_FUTURE_TOLERANCE:
-        logger.info("Step-up required: the caller's sign-in is not recent enough")
-        raise HTTPException(
-            status.HTTP_401_UNAUTHORIZED,
-            detail=STEP_UP_DETAIL,
-            headers={"WWW-Authenticate": STEP_UP_CHALLENGE},
-        )
 
 
 def _ordered(passkeys: tuple[Passkey, ...] | list[Passkey]) -> list[Passkey]:
@@ -118,6 +112,30 @@ async def _own_row(ctx: ServiceContext, *, lock: bool) -> Employee:
     if me is None:  # cannot happen for a valid principal; fail closed
         ctx.not_found()
     return me
+
+
+def _current_session_id(ctx: ServiceContext) -> str | None:
+    """The Keycloak session (`sid`) of the access token this request was made with, if it carried one."""
+    token = getattr(ctx.request.state, "verified_token", None)
+    return token.session_id if token is not None else None
+
+
+async def _end_other_sessions(ctx: ServiceContext, user_id: uuid.UUID, keep: str | None) -> int | None:
+    """End every Keycloak session of `user_id` except `keep` (R-M2). Returns how many ended, or None when
+    `keep` is unknown and ALL sessions were ended instead (Keycloak's logout does not report a count)."""
+    if keep is None:
+        await ctx.keycloak.logout_user(user_id)
+        return None
+    ended = 0
+    for session_id in await ctx.keycloak.list_user_sessions(user_id):
+        if session_id == keep:
+            continue
+        try:
+            await ctx.keycloak.delete_session(session_id)
+        except KeycloakNotFound:  # ended by itself meanwhile: the goal is reached
+            continue
+        ended += 1
+    return ended
 
 
 async def _notify_after_commit(ctx: ServiceContext, mailer: Mailer, message, *, failure: AuditEntry) -> None:
@@ -213,25 +231,67 @@ async def remove_my_passkey(
         ctx.not_found()  # not one of YOUR passkeys (or already gone): the same answer for every other id
     if len(live) <= 1:
         ctx.conflict(LAST_PASSKEY)
+    user_id, company_id, employee_pk = me.keycloak_user_id, me.company_id, me.id
+    keep = _current_session_id(ctx)
 
+    # 1. End the caller's OTHER sessions first (R-M2). If Keycloak fails here nothing was deleted yet: 503,
+    #    and the very same request can simply be sent again.
+    ended = await ctx.call_keycloak(
+        "credential.removed",
+        lambda: _end_other_sessions(ctx, user_id, keep),
+        company_id=company_id,
+        target_type="employee",
+        target_id=employee_pk,
+    )
+
+    # 2. Delete the passkey.
     async def delete() -> bool:
         try:
-            await ctx.keycloak.delete_credential(me.keycloak_user_id, credential_id)
+            await ctx.keycloak.delete_credential(user_id, credential_id)
         except KeycloakNotFound:  # removed in the meantime
             return False
         return True
 
     if not await ctx.call_keycloak(
-        "credential.removed", delete, company_id=me.company_id, target_type="employee", target_id=me.id
+        "credential.removed", delete, company_id=company_id, target_type="employee", target_id=employee_pk
     ):
         ctx.not_found()
-    await repo.mark_known_passkeys_removed(ctx.session, me.company_id, me.id, [credential_id])
+
+    # 3. Sweep once more: a session the removed device opened between step 1 and step 2 also ends. Best
+    #    effort - the passkey is already gone, so it can open no new session; a failure here is audited.
+    late: int | None = 0
+    try:
+        late = await _end_other_sessions(ctx, user_id, keep)
+    except KeycloakError as exc:
+        logger.warning("Second session sweep after a passkey removal failed: %s", exc)
+        await record_separately(
+            ctx.request.app.state.session_factory,
+            AuditEntry(
+                "credential.sessions_ended",
+                Outcome.FAILURE,
+                ctx.principal.actor,
+                company_id=company_id,
+                target_type="employee",
+                target_id=employee_pk,
+                reason="keycloak_unavailable",
+            ),
+            ctx.meta,
+        )
+    signed_out = "all" if ended is None or late is None else ended + late
+
+    await repo.mark_known_passkeys_removed(ctx.session, company_id, employee_pk, [credential_id])
     await ctx.audit(
         "credential.removed",
-        company_id=me.company_id,
+        company_id=company_id,
         target_type="employee",
-        target_id=me.id,
-        details={"passkey_id": credential_id, "label": chosen.label, "reason": "removed_by_owner"},
+        target_id=employee_pk,
+        details={
+            "passkey_id": credential_id,
+            "label": chosen.label,
+            "reason": "removed_by_owner",
+            "other_devices_signed_out": signed_out,  # never "session": redacted
+            "requesting_device_kept": keep is not None,
+        },
     )
     company = await repo.get_company(ctx.session, me.company_id)
     message = passkey_removed_email(
@@ -278,15 +338,20 @@ async def reset_employee_passkeys(
     await employees._not_self(ctx, target, "rule_r2_self_passkey_reset")
     await employees._protect_admins(ctx, target, roles)
     require_recent_authentication(ctx)
-    target = await repo.lock_employee(
-        ctx.session, target.company_id, target.id
-    )  # fresh values, one at a time
+    # Company row, then the employee row (lock order, ADR-0014): R4 below counts admins under the company
+    # lock (R-L1), and no other change of this person can overlap the reset. Fresh values, fresh roles.
+    await repo.lock_company(ctx.session, target.company_id)
+    target = await repo.lock_employee(ctx.session, target.company_id, target.id)
     if target is None or target.status not in RESETTABLE_STATUSES:
         ctx.conflict(NOT_RESETTABLE)
+    roles = await employees._target_roles(ctx, target)
     await employees._keep_one_active_admin(ctx, target, roles)
 
-    # 1. Keycloak, security-reducing first: lock the account, end every session, delete every passkey.
+    # 1. Keycloak, security-reducing first: take HR application access away (D7; first, so an HR client that
+    #    cannot be verified stops the reset before anything changed), lock the account, end every session,
+    #    delete every passkey.
     user_id, company_id = target.keycloak_user_id, target.company_id
+    await employees.remove_hr_app_access(ctx, target, roles, "credential.reset")
     for step in (
         lambda: ctx.keycloak.set_user_enabled(user_id, False),
         lambda: ctx.keycloak.logout_user(user_id),
@@ -310,7 +375,14 @@ async def reset_employee_passkeys(
     # 2. The database: back to `invited`, old passkeys closed, a new passkey_reset invitation to the address
     #    on record.
     previous_status = target.status
+    # Phase 6: pending requests are cancelled and running temporary roles end, in this same transaction.
+    await privileged_access.close_for_lifecycle(
+        ctx, company_id, target.id, reason=privileged_access.PASSKEYS_RESET
+    )
     target.status = "invited"
+    if employees.HR_APP in roles:
+        # D7: HR access must be granted again explicitly after re-activation. Every other role is kept.
+        await employees.drop_hr_app_role_record(ctx, target, reason="passkey_reset")
     closed = await repo.mark_known_passkeys_removed(ctx.session, company_id, target.id)
     company = await repo.get_company(ctx.session, company_id)
     actor = await repo.get_employee(ctx.session, company_id, ctx.tenant.employee_id)
@@ -361,6 +433,11 @@ async def reset_employee_passkeys(
         # Keycloak keeps the account locked without passkeys - fewer rights, never more. IT can simply
         # run the reset again.
         await ctx.session.rollback()
+        # Phase 6: the rollback also undid the end of the person's temporary roles. Keycloak has locked them
+        # out, so those roles must not outlive this either: ended again, in a transaction of their own.
+        await privileged_access.close_after_rollback(  # employee_id: `target` is expired by the rollback
+            ctx, company_id, employee_id, reason=privileged_access.PASSKEYS_RESET
+        )
         await record_separately(ctx.request.app.state.session_factory, failure, ctx.meta)
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=MAIL_UNAVAILABLE) from None
     await ctx.audit(

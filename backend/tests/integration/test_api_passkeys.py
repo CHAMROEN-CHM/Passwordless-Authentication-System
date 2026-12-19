@@ -302,6 +302,9 @@ def test_removing_a_passkey_deletes_it_in_keycloak_audits_and_notifies(
         "passkey_id": seeded["id"],  # the public Keycloak id (keys named "credential..." are redacted)
         "label": "Seeded laptop",
         "reason": "removed_by_owner",
+        # R-M2: this test token carries no `sid`, so EVERY session was ended (fail safe; see test_api_hardening)
+        "other_devices_signed_out": "all",
+        "requesting_device_kept": False,
     }
     assert [m["To"] for m in mail.sent] == [employee.email] and "Seeded laptop" in mail.sent[0].get_content()
 

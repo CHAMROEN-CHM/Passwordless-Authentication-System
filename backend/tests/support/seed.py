@@ -50,6 +50,7 @@ class SeededCompany:
     employees: dict[str, SeededEmployee] = field(default_factory=dict)
     invitations: dict[str, SeededInvitation] = field(default_factory=dict)  # by employee label
     passkeys: dict[str, str] = field(default_factory=dict)  # employee label -> Keycloak credential id
+    access_requests: dict[str, uuid.UUID] = field(default_factory=dict)  # employee label -> latest request id
 
     @property
     def all_employee_ids(self) -> list[uuid.UUID]:
@@ -145,6 +146,9 @@ def seed_company(conn: Connection, label: str) -> SeededCompany:
         {"c": company.id, "e": company.employees["employee"].id, "cred": credential_id},
     )
     company.passkeys["employee"] = credential_id
+    # Phase 6: one CLOSED request (pending more than 24 hours ago, never decided). Closed on purpose: an open
+    # request or a running grant would change what the seeded people may do in every other test.
+    company.access_requests["employee"] = seed_access_request(conn, company, "employee", shape="expired")
     return company
 
 
@@ -188,6 +192,60 @@ def seed_invitation(
         },
     )
     return invitation
+
+
+# Phase 6: privileged access requests in every shape a test needs, all consistent with migration 0007's
+# CHECK constraints (inserted by the superuser: the trigger only guards UPDATEs). `:by` is the company admin.
+_ACCESS_REQUEST_COLUMNS = (
+    "(id, company_id, employee_id, role, duration_minutes, reason, status, requested_at,"
+    " decided_by_employee_id, decided_at, expires_at, closed_by_employee_id, closed_at, close_reason)"
+)
+_ACCESS_REQUEST_SHAPES = {
+    # still pending, inside its 24 hours
+    "pending": "'pending', now() - interval '5 minutes', NULL, NULL, NULL, NULL, NULL, NULL",
+    # pending, but asked 25 hours ago: its time is over, nothing has stored 'expired' yet
+    "stale_pending": "'pending', now() - interval '25 hours', NULL, NULL, NULL, NULL, NULL, NULL",
+    # approved 5 minutes ago for :minutes minutes: RUNNING
+    "running": "'approved', now() - interval '10 minutes', :by, now() - interval '5 minutes',"
+    " now() - interval '5 minutes' + make_interval(mins => CAST(:minutes AS integer)), NULL, NULL, NULL",
+    # approved, and its time is over (status still 'approved': nothing has stored 'expired' yet)
+    "over": "'approved', now() - make_interval(mins => CAST(:minutes AS integer) + 65), :by, now() - make_interval(mins => CAST(:minutes AS integer) + 60),"
+    " now() - interval '60 minutes', NULL, NULL, NULL",
+    # pending two days ago, closed as expired after 24 hours
+    "expired": "'expired', now() - interval '2 days', NULL, NULL, NULL, NULL,"
+    " now() - interval '1 day', NULL",
+}
+
+
+def seed_access_request(
+    conn: Connection,
+    company: SeededCompany,
+    person: str,
+    *,
+    shape: str,
+    role: str = "it_admin",
+    minutes: int = 60,
+    decider: str = "company_admin",
+) -> uuid.UUID:
+    request_id = uuid.uuid4()
+    values = _ACCESS_REQUEST_SHAPES[shape]  # from the fixed table above, never from user input
+    statement = (
+        f"INSERT INTO accesshub.privileged_access_requests {_ACCESS_REQUEST_COLUMNS}"  # noqa: S608
+        f" VALUES (:id, :c, :e, :role, :minutes, 'Seeded request for tests', {values})"
+    )
+    conn.execute(
+        text(statement),
+        {
+            "id": request_id,
+            "c": company.id,
+            "e": company.employees[person].id,
+            "role": role,
+            "minutes": minutes,
+            "by": company.employees[decider].id,
+        },
+    )
+    company.access_requests[person] = request_id
+    return request_id
 
 
 def seed_invited_employee(conn: Connection, company: SeededCompany, label: str) -> SeededEmployee:

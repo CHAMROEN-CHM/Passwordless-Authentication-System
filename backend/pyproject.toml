@@ -9,10 +9,13 @@ testpaths = ["tests"]
 pythonpath = ["."]
 # Integration tests need the Docker stack. Run them with:  pytest -m integration
 # Browser end-to-end tests (step 3.8a, opt-in, slow):      pytest -m e2e tests/e2e
-addopts = "-ra --strict-markers -m \"not integration and not e2e\""
+# The REAL portal in a browser (step 3.8b, opt-in, slow):  pytest -m portal_e2e tests/e2e_portal
+# (3.8a and 3.8b both need port 5173: always run them as SEPARATE pytest sessions.)
+addopts = "-ra --strict-markers -m \"not integration and not e2e and not portal_e2e\""
 markers = [
     "integration: needs the Docker stack (postgres, keycloak) running",
     "e2e: real browser + virtual WebAuthn authenticator + temporary Keycloak realm (opt-in, slow)",
+    "portal_e2e: the real portal (production build) in a real browser, against a temporary realm (opt-in, slow)",
 ]
 filterwarnings = [
     # Starlette now prefers the "httpx2" package for TestClient; httpx still works.
