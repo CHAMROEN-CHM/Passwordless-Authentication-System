@@ -1,0 +1,148 @@
+# AccessHub local development stack.
+#
+#   docker compose up -d                 start postgres, keycloak, mailpit, api
+#   docker compose run --rm migrate      apply database migrations (owner role)
+#
+# Security notes:
+#   * Every published port is bound to 127.0.0.1, so nothing is reachable from your network.
+#   * Images are pinned by tag AND sha256 digest (exact, tamper-evident bytes).
+#   * ${VAR:?msg} makes Compose refuse to start if a secret is missing from .env.
+#   * Keycloak runs in "start-dev" mode (HTTP). That is for local development ONLY.
+
+name: accesshub
+
+services:
+  postgres:
+    image: postgres:17.11-alpine3.23@sha256:3a5d537cf82c9dc297fe985add4a7e1111b5c9ec52439073968d0fec9cf1ed08
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?POSTGRES_SUPERUSER_PASSWORD is missing - run scripts/generate_dev_env.py}
+      KEYCLOAK_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?KEYCLOAK_DB_PASSWORD is missing}
+      ACCESSHUB_DB_NAME: ${ACCESSHUB_DB_NAME:-accesshub}
+      ACCESSHUB_DB_OWNER_USER: ${ACCESSHUB_DB_OWNER_USER:-accesshub_owner}
+      ACCESSHUB_DB_OWNER_PASSWORD: ${ACCESSHUB_DB_OWNER_PASSWORD:?ACCESSHUB_DB_OWNER_PASSWORD is missing}
+      ACCESSHUB_DB_APP_USER: ${ACCESSHUB_DB_APP_USER:-accesshub_app}
+      ACCESSHUB_DB_APP_PASSWORD: ${ACCESSHUB_DB_APP_PASSWORD:?ACCESSHUB_DB_APP_PASSWORD is missing}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.1@sha256:3f3c5f8e03c614774b4bd9173b88391fefa4153bfc010d8012d59ad825377332
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?KEYCLOAK_DB_PASSWORD is missing}
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_BOOTSTRAP_ADMIN_USERNAME:?KC_BOOTSTRAP_ADMIN_USERNAME is missing}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD:?KC_BOOTSTRAP_ADMIN_PASSWORD is missing}
+      # One public issuer for everyone (browser AND containers) ...
+      KC_HOSTNAME: http://localhost:8080
+      # ... while containers may still call back-channel endpoints at http://keycloak:8080
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HEALTH_ENABLED: "true"
+    volumes:
+      - ./infra/keycloak/realm:/opt/keycloak/data/import:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      # The image has no curl; use bash's /dev/tcp against the internal management port 9000.
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000 &&
+          printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+          grep -q '"UP"' <&3
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+  mailpit:
+    image: axllent/mailpit:v1.33.0@sha256:9b3a463be15354c0f0eba91697d80e3e0d8a5623ef0e627cacc836bc17fd5231
+    # Development mail catcher: it accepts every message and delivers NOTHING to the outside world.
+    # Web inbox on 8025; SMTP on 1025 for the API (decision D3). Both on loopback only - never 0.0.0.0.
+    # Inside the Docker network, Keycloak and the API container reach SMTP at mailpit:1025.
+    ports:
+      - "127.0.0.1:8025:8025"
+      - "127.0.0.1:1025:1025"
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ./backend
+    image: accesshub-api:dev
+    environment:
+      ACCESSHUB_ENVIRONMENT: ${ACCESSHUB_ENVIRONMENT:-development}
+      ACCESSHUB_DB_HOST: postgres
+      ACCESSHUB_DB_PORT: "5432"
+      ACCESSHUB_DB_NAME: ${ACCESSHUB_DB_NAME:-accesshub}
+      ACCESSHUB_DB_APP_USER: ${ACCESSHUB_DB_APP_USER:-accesshub_app}
+      ACCESSHUB_DB_APP_PASSWORD: ${ACCESSHUB_DB_APP_PASSWORD:?ACCESSHUB_DB_APP_PASSWORD is missing}
+      ACCESSHUB_CORS_ORIGINS: ${ACCESSHUB_CORS_ORIGINS:?ACCESSHUB_CORS_ORIGINS is missing}
+      ACCESSHUB_KEYCLOAK_PUBLIC_URL: ${ACCESSHUB_KEYCLOAK_PUBLIC_URL:-http://localhost:8080}
+      # Inside Docker the API reaches Keycloak by service name; tokens still say iss=localhost:8080.
+      ACCESSHUB_KEYCLOAK_INTERNAL_URL: http://keycloak:8080
+      ACCESSHUB_KEYCLOAK_REALM: ${ACCESSHUB_KEYCLOAK_REALM:-accesshub}
+      ACCESSHUB_KEYCLOAK_CLIENT_ID: ${ACCESSHUB_KEYCLOAK_CLIENT_ID:-accesshub-backend}
+      ACCESSHUB_KEYCLOAK_CLIENT_SECRET: ${ACCESSHUB_KEYCLOAK_CLIENT_SECRET:?ACCESSHUB_KEYCLOAK_CLIENT_SECRET is missing - run scripts/generate_dev_env.py --add-missing}
+      # Invitation e-mails go to Mailpit inside the Docker network; it delivers nothing outside (D3).
+      ACCESSHUB_SMTP_HOST: mailpit
+      ACCESSHUB_SMTP_PORT: "1025"
+      ACCESSHUB_PORTAL_URL: ${ACCESSHUB_PORTAL_URL:-http://localhost:5173}
+    # Host port 8010 (8000 is used by another local project). Inside the container: 8000.
+    ports:
+      - "127.0.0.1:8010:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+    # Container hardening: read-only filesystem, no Linux capabilities, no privilege escalation.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  # One-off job: `docker compose run --rm migrate`. Only this service gets the OWNER password.
+  migrate:
+    image: accesshub-api:dev
+    # Locally built image: never try to download a same-named image from a public registry.
+    pull_policy: never
+    profiles: ["tools"]
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      ACCESSHUB_DB_HOST: postgres
+      ACCESSHUB_DB_PORT: "5432"
+      ACCESSHUB_DB_NAME: ${ACCESSHUB_DB_NAME:-accesshub}
+      ACCESSHUB_DB_OWNER_USER: ${ACCESSHUB_DB_OWNER_USER:-accesshub_owner}
+      ACCESSHUB_DB_OWNER_PASSWORD: ${ACCESSHUB_DB_OWNER_PASSWORD:?ACCESSHUB_DB_OWNER_PASSWORD is missing}
+      # The role that migrations GRANT table privileges to (must match the API's runtime role).
+      ACCESSHUB_DB_APP_USER: ${ACCESSHUB_DB_APP_USER:-accesshub_app}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  postgres-data:

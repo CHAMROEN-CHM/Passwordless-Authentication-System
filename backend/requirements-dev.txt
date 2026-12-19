@@ -1,0 +1,8 @@
+# Development and test tools (never installed in the production image).
+-r requirements.txt
+pytest==9.2.0
+ruff==0.17.4
+# Browser end-to-end tests (step 3.8a). 1.65.0 = newest release >= 2 weeks old on 2026-11-24 (uploaded
+# 2026-11-09), the same release as the portal suite's @playwright/test (D10). Its only dependency is
+# greenlet (already pinned in constraints.txt). Browser: `python -m playwright install --only-shell chromium`.
+playwright==1.65.0

@@ -1,0 +1,13 @@
+# Keep the image small and free of secrets/dev files.
+.env
+.env.*
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+tests/
+requirements-dev.txt
+Dockerfile
+.dockerignore

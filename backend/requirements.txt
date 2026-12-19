@@ -1,0 +1,14 @@
+# AccessHub API runtime dependencies.
+# Exact pins (==) so every install gets the same, reviewed code.
+# Policy: newest stable release that was at least 2 weeks old when chosen (2026-11-20).
+# Transitive dependencies are pinned in constraints.txt.
+-c constraints.txt
+fastapi==0.162.0
+uvicorn==0.54.0
+pydantic==2.14.3
+pydantic-settings==2.16.2
+sqlalchemy[asyncio]==2.1.8
+psycopg[binary]==3.3.8
+alembic==1.20.1
+pyjwt[crypto]==2.15.1
+httpx==0.28.1
